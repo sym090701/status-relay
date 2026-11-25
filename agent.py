@@ -102,6 +102,11 @@ def poll_once(base_url: str, token: str, store: AgentStore, limit: int) -> int:
     return len(events)
 
 
+def heartbeat(base_url: str, token: str, store: AgentStore) -> None:
+    agent_id = os.environ.get("AGENT_ID", "nas-agent")
+    request_json(f"{base_url.rstrip('/')}/v1/heartbeat", token, method="POST", body={"agent_id": agent_id, "cursor": store.cursor(), "status": "ok"})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -114,6 +119,7 @@ def main() -> None:
     while True:
         try:
             received = poll_once(base_url, token, store, limit)
+            heartbeat(base_url, token, store)
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as exc:
             print(f"poll failed: {exc}")
             if args.once:

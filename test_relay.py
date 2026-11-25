@@ -50,6 +50,7 @@ class RelayTests(unittest.TestCase):
         cfg.db_path = Path(self.temp.name) / "relay.sqlite3"
         cfg.ingest_keys = {"demo": "webhook-secret"}
         cfg.ingest_projects = {"demo": "p"}
+        cfg.query_tokens = {"p": "query-secret"}
         cfg.agent_tokens = {"nas158": "agent-secret"}
         cfg.max_body_bytes = 65536
         cfg.timestamp_skew = 300
@@ -171,6 +172,19 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 503)
         error.exception.close()
         self.assertEqual(self.server.store.pending_count(), 1)
+
+    def test_project_history_latest_and_heartbeat_are_scoped(self):
+        event = {"event_id":"history-1","project":"p","source":"s","kind":"status","schema_version":1,"payload":{"ok":True}}
+        self.json_request(signed_request(f"{self.base}/v1/events", json.dumps(event).encode(), "webhook-secret"))
+        query=urllib.request.Request(f"{self.base}/v1/projects/p/latest",headers={"Authorization":"Bearer query-secret"})
+        self.assertEqual(self.json_request(query)["items"][0]["event_id"],"history-1")
+        forbidden=urllib.request.Request(f"{self.base}/v1/projects/other/latest",headers={"Authorization":"Bearer query-secret"})
+        with self.assertRaises(urllib.error.HTTPError) as error: self.json_request(forbidden)
+        self.assertEqual(error.exception.code,401); error.exception.close()
+        heartbeat=urllib.request.Request(f"{self.base}/v1/heartbeat",data=b'{"agent_id":"nas158","cursor":1}',headers={"Authorization":"Bearer agent-secret","Content-Type":"application/json"},method="POST")
+        self.assertEqual(self.json_request(heartbeat)["ok"],True)
+        metrics=urllib.request.Request(f"{self.base}/metrics",headers={"Authorization":"Bearer agent-secret"})
+        self.assertEqual(self.json_request(metrics)["heartbeats"][0]["agent_id"],"nas158")
 
 
 if __name__ == "__main__":

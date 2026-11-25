@@ -56,6 +56,8 @@ class Store:
         with self.connect() as db:
             db.executescript('''PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS home_state (id INTEGER PRIMARY KEY CHECK(id=1),updated_at INTEGER NOT NULL,data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS home_state_history (id INTEGER PRIMARY KEY AUTOINCREMENT,updated_at INTEGER NOT NULL,data TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS home_state_history_time_idx ON home_state_history(updated_at);
                 CREATE TABLE IF NOT EXISTS commands (request_id TEXT PRIMARY KEY,device_id TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,status TEXT NOT NULL,reason TEXT NOT NULL,lease_until INTEGER,window TEXT);
                 CREATE TABLE IF NOT EXISTS nonces (device_id TEXT NOT NULL,nonce TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(device_id,nonce));
                 CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT NOT NULL,at INTEGER NOT NULL,source TEXT NOT NULL,status TEXT NOT NULL,reason TEXT NOT NULL,window TEXT);
@@ -150,12 +152,22 @@ class HomeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=urlsplit(self.path).path
         if path=='/healthz': return self.send(200,{'ok':True})
-        if path=='/v1/home/state' or path.startswith('/v1/home/commands/'):
+        if path in ('/v1/home/state','/v1/home/history') or path.startswith('/v1/home/commands/'):
             if not self.auth(self.server.cfg.read_token): return self.send(401,{'error':'unauthorized'})
             if path=='/v1/home/state':
                 with self.server.store.connect() as db: row=db.execute('SELECT * FROM home_state WHERE id=1').fetchone()
                 if not row: return self.send(200,{'freshness':'offline','updated_at':None,'data':None})
                 age=max(0,int(time.time())-row['updated_at']); freshness='fresh' if age<=STATE_STALE_SECONDS else ('stale' if age<=600 else 'offline'); return self.send(200,{'freshness':freshness,'updated_at':row['updated_at'],'age_seconds':age,'data':json.loads(row['data'])})
+            if path=='/v1/home/history':
+                query=urlsplit(self.path).query
+                from urllib.parse import parse_qs
+                params=parse_qs(query)
+                try:
+                    start=max(0,int(params.get('from',['0'])[0])); end=max(start,int(params.get('to',[str(int(time.time()))])[0])); limit=min(500,max(1,int(params.get('limit',['100'])[0])))
+                except ValueError: return self.send(400,{'error':'invalid_history_query'})
+                with self.server.store.connect() as db:
+                    rows=db.execute('SELECT updated_at,data FROM home_state_history WHERE updated_at>=? AND updated_at<=? ORDER BY updated_at DESC LIMIT ?',(start,end,limit)).fetchall()
+                return self.send(200,{'items':[{'updated_at':row['updated_at'],'data':json.loads(row['data'])} for row in rows]})
             rid=path.removeprefix('/v1/home/commands/'); item=self.server.store.status(rid)
             return self.send(200,item) if item else self.send(404,{'error':'not_found'})
         return self.send(404,{'error':'not_found'})
@@ -165,7 +177,10 @@ class HomeHandler(BaseHTTPRequestHandler):
         raw=self.body()
         try: data=json.loads(raw or b''); assert valid_state(data); encoded=json.dumps(data,separators=(',',':'),allow_nan=False)
         except (ValueError,TypeError,AssertionError): return self.send(400,{'error':'invalid_state'})
-        with self.server.store.lock,self.server.store.connect() as db: db.execute('INSERT INTO home_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data',(int(time.time()),encoded))
+        now=int(time.time())
+        with self.server.store.lock,self.server.store.connect() as db:
+            db.execute('INSERT INTO home_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data',(now,encoded))
+            db.execute('INSERT INTO home_state_history(updated_at,data) VALUES(?,?)',(now,encoded))
         return self.send(200,{'ok':True})
     def do_POST(self):
         path=self.path

@@ -49,6 +49,12 @@ class HomeTests(unittest.TestCase):
         self.assertEqual(self.req('/v1/home/commands','POST',{},token='read-secret')[0],401)
         self.assertEqual(self.req('/v1/home/state','PUT',{'wifi_password':'secret'},token='agent-secret')[0],400)
 
+    def test_history_is_read_only_and_scoped(self):
+        self.assertEqual(self.req('/v1/home/state','PUT',{'quota':{},'mac':{},'preheat':{}},token='agent-secret')[0],200)
+        code,result=self.req('/v1/home/history',token='read-secret')
+        self.assertEqual(code,200); self.assertEqual(len(result['items']),1)
+        self.assertEqual(self.req('/v1/home/history',token='agent-secret')[0],401)
+
     def test_expiry_replay_and_idempotency_across_restart(self):
         rid=str(uuid.uuid4()); body={'request_id':rid,'operation':'preheat','expires_at':int(time.time())+60}
         self.assertEqual(self.req('/v1/home/commands','POST',body,sign=True,nonce='fixednonce123456')[0],202)

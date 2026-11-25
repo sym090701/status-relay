@@ -40,6 +40,7 @@ class RelayConfig:
         self.ingest_keys = _parse_map(os.environ.get("RELAY_INGEST_KEYS", ""))
         self.ingest_projects = _parse_map(os.environ.get("RELAY_INGEST_PROJECTS", ""))
         self.agent_tokens = _parse_map(os.environ.get("RELAY_AGENT_TOKENS", ""))
+        self.query_tokens = _parse_map(os.environ.get("RELAY_QUERY_TOKENS", ""))
         self.max_body_bytes = int(os.environ.get("RELAY_MAX_BODY_BYTES", "65536"))
         self.timestamp_skew = int(os.environ.get("RELAY_TIMESTAMP_SKEW", "300"))
         self.event_ttl = int(os.environ.get("RELAY_EVENT_TTL", "604800"))
@@ -72,6 +73,7 @@ class RelayStore:
                     source TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     payload TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
@@ -85,8 +87,17 @@ class RelayStore:
                     expires_at INTEGER NOT NULL,
                     PRIMARY KEY (key_id, nonce)
                 );
+                CREATE TABLE IF NOT EXISTS agent_heartbeats (
+                    agent_id TEXT PRIMARY KEY,
+                    seen_at INTEGER NOT NULL,
+                    cursor INTEGER NOT NULL,
+                    status TEXT NOT NULL
+                );
                 """
             )
+            columns = {row[1] for row in db.execute("PRAGMA table_info(events)").fetchall()}
+            if "schema_version" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1")
 
     @contextmanager
     def connection(self):
@@ -120,8 +131,8 @@ class RelayStore:
                 cur = db.execute(
                     """
                     INSERT INTO events
-                    (event_id, project, source, kind, payload, created_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (event_id, project, source, kind, payload, schema_version, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         event["event_id"],
@@ -129,6 +140,7 @@ class RelayStore:
                         event["source"],
                         event["kind"],
                         json.dumps(event["payload"], ensure_ascii=False, separators=(",", ":")),
+                        int(event.get("schema_version", 1)),
                         now,
                         now + self.event_ttl,
                     ),
@@ -145,7 +157,7 @@ class RelayStore:
             db.execute("DELETE FROM events WHERE expires_at < ? AND acked_at IS NOT NULL", (now,))
             rows = db.execute(
                 """
-                SELECT seq, event_id, project, source, kind, payload, created_at
+                SELECT seq, event_id, project, source, kind, payload, schema_version, created_at
                 FROM events
                 WHERE seq > ? AND acked_at IS NULL AND expires_at >= ?
                 ORDER BY seq ASC LIMIT ?
@@ -165,6 +177,7 @@ class RelayStore:
                     "source": row["source"],
                     "kind": row["kind"],
                     "payload": json.loads(row["payload"]),
+                    "schema_version": int(row["schema_version"]),
                     "created_at": int(row["created_at"]),
                 }
                 for row in rows
@@ -185,6 +198,35 @@ class RelayStore:
         with self.lock, self.connection() as db:
             row = db.execute("SELECT COUNT(*) AS n FROM events WHERE acked_at IS NULL").fetchone()
             return int(row["n"])
+
+    def pending_age(self, now: int) -> int | None:
+        with self.lock, self.connection() as db:
+            row = db.execute("SELECT MIN(created_at) FROM events WHERE acked_at IS NULL").fetchone()
+            return max(0, now - int(row[0])) if row[0] is not None else None
+
+    def heartbeat(self, agent_id: str, cursor: int, status: str, now: int) -> None:
+        with self.lock, self.connection() as db:
+            db.execute("INSERT INTO agent_heartbeats(agent_id,seen_at,cursor,status) VALUES(?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET seen_at=excluded.seen_at,cursor=excluded.cursor,status=excluded.status", (agent_id, now, cursor, status))
+
+    def history(self, project: str, start: int, end: int, kind: str | None, limit: int) -> list[dict[str, Any]]:
+        with self.lock, self.connection() as db:
+            query = "SELECT seq,event_id,project,source,kind,payload,schema_version,created_at,acked_at FROM events WHERE project=? AND created_at BETWEEN ? AND ?"
+            args: list[Any] = [project, start, end]
+            if kind:
+                query += " AND kind=?"; args.append(kind)
+            query += " ORDER BY created_at DESC LIMIT ?"; args.append(limit)
+            rows=db.execute(query,args).fetchall()
+        return [{"seq":int(r["seq"]),"event_id":r["event_id"],"project":r["project"],"source":r["source"],"kind":r["kind"],"schema_version":int(r["schema_version"]),"payload":json.loads(r["payload"]),"created_at":int(r["created_at"]),"acked":r["acked_at"] is not None} for r in rows]
+
+    def latest(self, project: str, limit: int) -> list[dict[str, Any]]:
+        rows=self.history(project,0,int(time.time()),None,1000)
+        seen=set(); result=[]
+        for row in rows:
+            key=(row["source"],row["kind"])
+            if key in seen: continue
+            seen.add(key); result.append(row)
+            if len(result)>=limit: break
+        return result
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -264,11 +306,39 @@ class RelayHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def verify_query(self, project: str) -> bool:
+        auth = self.headers.get("Authorization", "")
+        scheme, _, token = auth.partition(" ")
+        expected = self.cfg.query_tokens.get(project)
+        if scheme.lower() != "bearer" or not expected or not hmac.compare_digest(token, expected):
+            self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid project query credentials"})
+            return False
+        return True
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/healthz":
-            self.send_json(HTTPStatus.OK, {"ok": True, "pending": self.store.pending_count()})
+            now=int(time.time())
+            self.send_json(HTTPStatus.OK, {"ok": True, "pending": self.store.pending_count(), "oldest_pending_age_seconds": self.store.pending_age(now)})
             return
+        if parsed.path == "/metrics":
+            if not self.verify_agent(): return
+            now=int(time.time())
+            with self.store.connection() as db:
+                heartbeats=[dict(row) for row in db.execute("SELECT agent_id,seen_at,cursor,status FROM agent_heartbeats").fetchall()]
+            self.send_json(HTTPStatus.OK, {"pending": self.store.pending_count(), "oldest_pending_age_seconds": self.store.pending_age(now), "heartbeats":[{**row,"age_seconds":max(0,now-int(row["seen_at"]))} for row in heartbeats]})
+            return
+        parts=parsed.path.strip("/").split("/")
+        if len(parts)==4 and parts[:2]==["v1","projects"] and parts[3] in ("history","latest"):
+            project=parts[2]
+            if not self.verify_query(project): return
+            q=parse_qs(parsed.query); now=int(time.time())
+            try:
+                start=max(0,int(q.get("from",[str(now-604800)])[0])); end=max(start,int(q.get("to",[str(now)])[0])); limit=min(500,max(1,int(q.get("limit",["100"])[0])))
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST,{"error":"invalid history query"}); return
+            if parts[3]=="latest": self.send_json(HTTPStatus.OK,{"project":project,"items":self.store.latest(project,limit)}); return
+            self.send_json(HTTPStatus.OK,{"project":project,"items":self.store.history(project,start,end,q.get("kind",[None])[0],limit)}); return
         if parsed.path != "/v1/events":
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
@@ -308,6 +378,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             if not all(isinstance(event.get(field), str) and event[field].strip() for field in required[:4]):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": "event metadata must be non-empty strings"})
                 return
+            if type(event.get("schema_version", 1)) is not int or not 1 <= event.get("schema_version", 1) <= 10:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid schema_version"}); return
             if self.cfg.ingest_projects.get(self.headers.get("X-Relay-Key-Id", "")) != event["project"]:
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "key not authorized for project"})
                 return
@@ -318,6 +390,13 @@ class RelayHandler(BaseHTTPRequestHandler):
             seq, duplicate = result
             self.send_json(HTTPStatus.OK, {"accepted": True, "duplicate": duplicate, "seq": seq})
             return
+        if parsed.path == "/v1/heartbeat":
+            if not self.verify_agent(): return
+            try: value=json.loads(body)
+            except json.JSONDecodeError: self.send_json(HTTPStatus.BAD_REQUEST,{"error":"invalid JSON"}); return
+            if not isinstance(value,dict) or not isinstance(value.get("agent_id"),str) or not isinstance(value.get("cursor"),int) or value.get("cursor")<0 or not isinstance(value.get("status","ok"),str):
+                self.send_json(HTTPStatus.BAD_REQUEST,{"error":"invalid heartbeat"}); return
+            self.store.heartbeat(value["agent_id"][:64],value["cursor"],value.get("status","ok")[:32],int(time.time())); self.send_json(HTTPStatus.OK,{"ok":True}); return
         if parsed.path == "/v1/ack":
             if not self.verify_agent():
                 return

@@ -16,6 +16,11 @@
 - 仅使用 Python 标准库，无第三方运行时依赖；
 - systemd 服务模板；
 - 不包含设备命令下发，默认只传状态数据。
+- 项目级历史和最新状态查询（需单独的只读查询令牌）；
+- Agent 心跳、积压年龄和受保护指标接口；
+- SQLite 在线备份与完整性检查脚本。
+
+本轮新增功能已在本地测试并同步到代码仓库；143/158 的线上服务仍保持上一版，待下一次有明确远程维护窗口时再升级。
 
 ## 架构
 
@@ -82,7 +87,19 @@ NAS Agent 提交已保存的 `event_id` 数组：
 
 ### `GET /healthz`
 
-返回服务状态和当前未确认事件数量。它不包含密钥或事件内容。
+返回服务状态、未确认事件数量和最老未确认事件年龄。它不包含密钥或事件内容。
+
+### `GET /v1/projects/{project}/history`
+
+使用该项目专用的 `RELAY_QUERY_TOKENS` Bearer token 查询历史事件。支持 `from`、`to`、`kind` 和 `limit` 参数；默认查询最近 7 天，最多返回 500 条。该接口只读项目自身数据，不允许使用 NAS Agent token。
+
+### `GET /v1/projects/{project}/latest`
+
+使用同一项目查询令牌返回每个 `source + kind` 的最新事件。
+
+### `POST /v1/heartbeat` 和 `GET /metrics`
+
+NAS Agent 使用自己的 Bearer token 提交心跳。`/metrics` 也只对 Agent token 开放，返回各 Agent 最后心跳、cursor、积压数量和最老事件年龄；不要把它公开到公网。
 
 ## 本地运行
 
@@ -154,6 +171,7 @@ python3 agent.py --once
 | `RELAY_INGEST_KEYS` | 无，必填 | Webhook 签名密钥映射 |
 | `RELAY_INGEST_PROJECTS` | 无，必填 | 上报 key 到项目名的授权映射；所有 key 均需配置 |
 | `RELAY_AGENT_TOKENS` | 无，必填 | Agent Bearer token 映射 |
+| `RELAY_QUERY_TOKENS` | 空 | 项目只读查询 token，格式为 `project=token`；不与 Agent token 复用 |
 | `RELAY_MAX_BODY_BYTES` | `65536` | 请求体大小上限，单位字节 |
 | `RELAY_TIMESTAMP_SKEW` | `300` | 签名时间戳允许的偏差，单位秒 |
 | `RELAY_EVENT_TTL` | `604800` | 事件投递有效期，默认 7 天 |
@@ -162,6 +180,7 @@ python3 agent.py --once
 | `RELAY_AGENT_TOKEN` | 无，必填 | Agent 的 Bearer token |
 | `AGENT_DATA_DIR` | `./data/nas-agent` | Agent 本地 SQLite 目录 |
 | `AGENT_POLL_SECONDS` | `30` | Agent 轮询间隔，单位秒 |
+| `AGENT_ID` | `nas-agent` | Agent 心跳中的稳定标识 |
 
 部署后可检查：
 
@@ -181,20 +200,20 @@ journalctl -u status-relay-agent.service -n 50 --no-pager
 - NAS 端目前将所有项目的事件保存在同一个 `events.sqlite3` 中，按 `project` 字段区分；尚无历史记录或最新状态的远程查询接口。
 - 事件默认有效期为 7 天。超过有效期的未确认事件不会再投递；如 NAS 可能离线更久，应调整 `RELAY_EVENT_TTL` 并监控队列。
 - 当前 Agent token 共享同一个队列和 ACK 状态，**不是**多 NAS 独立消费或读取隔离。上报密钥绑定项目，但这不等于完整的多租户权限系统。
+- 项目历史查询已按查询 token 隔离；NAS Agent 队列本身仍是共享消费者模型，不要把 Agent token 交给小喵或公网项目。
 - Relay 自身提供 HTTP；Tailscale 内传输由 Tailnet 保护。若通过公网访问，必须另行配置 HTTPS 反向代理，且不应公开 Agent 拉取和 ACK 接口。
 - `event_id` 重复时以首次入队记录为准；客户端重试应保留原 `event_id`，但使用新的 Nonce 和签名。`send_event.py` 每次执行都会生成新 `event_id`。
 - 队列达到 `RELAY_MAX_EVENTS` 时，新事件返回 503，需要发送端保留原 `event_id` 并稍后重试；已存在的事件仍可幂等重试。上限按事件条数而非数据库字节数计算，不能替代磁盘配额与告警。已确认且过期的事件可在后续请求中清理；过期但未确认的事件被保留，需人工检查和处理，避免静默丢数据。
 - Agent 每批最多拉取 100 条，遇到满批会立即拉取下一批；不足一批时按 `AGENT_POLL_SECONDS` 等待。默认轮询间隔为 30 秒，正常情况下会带来最多约一个轮询周期的额外延迟，网络和故障会增加延迟。
-- 本项目尚未提供管理界面、自动备份、死信队列或独立的多消费者投递状态。
+- 本项目尚未提供管理界面、自动定时备份、死信队列或独立的多消费者投递状态；`backup_relay.py` 只提供手动一致性备份。
 
 ## 计划：按项目存储与远程查询
 
-以下是待实现的需求，当前版本尚不支持：
+以下是尚未实现或仍需部署的扩展：
 
 - NAS 按项目分目录和 SQLite 文件保存历史事件，例如 `xiaomiao/events.sqlite3` 和 `cellnest/events.sqlite3`。已有数据按 `project` 迁移，迁移前备份并验证数据完整性。
-- 提供历史记录查询，支持按项目、时间范围、来源和事件类型筛选，并分页返回结果。
-- 提供最新状态查询：按项目及来源、事件类型获取最近的状态，同时保留历史记录。状态过期与离线的判断规则需要在实现时明确。
-- NAS 提供只读查询服务，通过 Tailscale 供 143 服务器访问；其他公网项目可通过 143 上经过 HTTPS 和鉴权的入口查询。NAS 无需直接开放公网入站端口。
+- NAS 按项目分文件保存历史事件；当前 Relay 查询接口已经支持项目历史和最新事件，NAS 本地仍使用单个事件库。
+- 提供 NAS 侧的只读查询服务，通过 Tailscale 供 143 服务器访问；当前公网项目使用 143 上的项目查询接口。
 - 按项目配置独立的读写凭据和授权范围，限制跨项目访问；对项目名做安全校验，避免其被用作任意文件路径。中转队列现有的拉取和 ACK 接口不作为历史查询接口。
 - 记录查询访问日志，保护凭据和敏感数据；远程请求只允许读取，不提供任意文件访问或设备控制。
 
