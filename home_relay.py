@@ -42,17 +42,20 @@ class HomeConfig:
         self.agent_token = os.environ['HOME_AGENT_TOKEN']
         self.device_id = os.environ['HOME_DEVICE_ID']
         self.device_secret = os.environ['HOME_DEVICE_SECRET']
+        self.history_ttl = int(os.environ.get('HOME_HISTORY_TTL', '2592000'))
+        self.history_max_rows = int(os.environ.get('HOME_HISTORY_MAX_ROWS', '100000'))
         if min(map(len,(self.read_token,self.agent_token,self.device_secret))) < 32:
             raise ValueError('home credentials must be at least 32 characters')
         if len({self.read_token,self.agent_token,self.device_secret}) != 3: raise ValueError('credentials must be distinct')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',self.device_id): raise ValueError('invalid device id')
+        if self.history_ttl < 3600 or self.history_max_rows < 1000: raise ValueError('invalid history retention settings')
     @classmethod
     def for_test(cls,path):
-        obj=object.__new__(cls); obj.db=path; obj.read_token='read-secret'; obj.agent_token='agent-secret'; obj.device_id='device1'; obj.device_secret='command-secret'; return obj
+        obj=object.__new__(cls); obj.db=path; obj.read_token='read-secret'; obj.agent_token='agent-secret'; obj.device_id='device1'; obj.device_secret='command-secret'; obj.history_ttl=2592000; obj.history_max_rows=100000; return obj
 
 class Store:
-    def __init__(self,path):
-        self.path=path; path.parent.mkdir(parents=True,exist_ok=True); self.lock=threading.RLock()
+    def __init__(self,path,history_ttl=2592000,history_max_rows=100000):
+        self.path=path; self.history_ttl=history_ttl; self.history_max_rows=history_max_rows; path.parent.mkdir(parents=True,exist_ok=True); self.lock=threading.RLock()
         with self.connect() as db:
             db.executescript('''PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS home_state (id INTEGER PRIMARY KEY CHECK(id=1),updated_at INTEGER NOT NULL,data TEXT NOT NULL);
@@ -127,6 +130,12 @@ class Store:
             db.execute("UPDATE commands SET reason=? WHERE request_id=?",('operator_resolved:'+reason,rid))
             self.audit(db,rid,'local-operator','unknown','operator_resolved:'+reason)
             return True
+    def record_state(self, now, encoded):
+        with self.lock,self.connect() as db:
+            db.execute('INSERT INTO home_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data',(now,encoded))
+            db.execute('INSERT INTO home_state_history(updated_at,data) VALUES(?,?)',(now,encoded))
+            db.execute('DELETE FROM home_state_history WHERE updated_at<?',(now-self.history_ttl,))
+            db.execute('DELETE FROM home_state_history WHERE id IN (SELECT id FROM home_state_history ORDER BY updated_at DESC,id DESC LIMIT -1 OFFSET ?)',(self.history_max_rows,))
 
 class HomeHandler(BaseHTTPRequestHandler):
     def log_message(self,fmt,*args): pass
@@ -178,9 +187,7 @@ class HomeHandler(BaseHTTPRequestHandler):
         try: data=json.loads(raw or b''); assert valid_state(data); encoded=json.dumps(data,separators=(',',':'),allow_nan=False)
         except (ValueError,TypeError,AssertionError): return self.send(400,{'error':'invalid_state'})
         now=int(time.time())
-        with self.server.store.lock,self.server.store.connect() as db:
-            db.execute('INSERT INTO home_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data',(now,encoded))
-            db.execute('INSERT INTO home_state_history(updated_at,data) VALUES(?,?)',(now,encoded))
+        self.server.store.record_state(now, encoded)
         return self.send(200,{'ok':True})
     def do_POST(self):
         path=self.path
@@ -208,7 +215,7 @@ class HomeHandler(BaseHTTPRequestHandler):
 
 class HomeServer(ThreadingHTTPServer):
     request_queue_size=64
-    def __init__(self,address,cfg): super().__init__(address,HomeHandler); self.cfg=cfg; self.store=Store(cfg.db)
+    def __init__(self,address,cfg): super().__init__(address,HomeHandler); self.cfg=cfg; self.store=Store(cfg.db,cfg.history_ttl,cfg.history_max_rows)
 
 if __name__=='__main__':
     cfg=HomeConfig(); server=HomeServer((os.environ.get('HOME_RELAY_BIND','127.0.0.1'),int(os.environ.get('HOME_RELAY_PORT','8781'))),cfg)

@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -84,15 +85,17 @@ def request_json(url: str, token: str, method: str = "GET", body: dict[str, Any]
         return json.loads(response.read())
 
 
-def poll_once(base_url: str, token: str, store: AgentStore, limit: int) -> int:
+def poll_once(base_url: str, token: str, store: AgentStore, limit: int, consumer_id: str | None = None) -> int:
     cursor = store.cursor()
-    result = request_json(f"{base_url.rstrip('/')}/v1/events?cursor={cursor}&limit={limit}", token)
+    endpoint = f"{base_url.rstrip('/')}/v1/consumers/{quote(consumer_id, safe='')}/events" if consumer_id else f"{base_url.rstrip('/')}/v1/events"
+    result = request_json(f"{endpoint}?cursor={cursor}&limit={limit}", token)
     events = result.get("events", [])
     if not events:
         return 0
     new_cursor = store.save_events(events)
+    ack_endpoint = f"{base_url.rstrip('/')}/v1/consumers/{quote(consumer_id, safe='')}/ack" if consumer_id else f"{base_url.rstrip('/')}/v1/ack"
     request_json(
-        f"{base_url.rstrip('/')}/v1/ack",
+        ack_endpoint,
         token,
         method="POST",
         body={"event_ids": [event["event_id"] for event in events]},
@@ -113,13 +116,15 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
     base_url = os.environ["RELAY_URL"]
-    token = os.environ["RELAY_AGENT_TOKEN"]
+    token = os.environ.get("RELAY_CONSUMER_TOKEN") or os.environ["RELAY_AGENT_TOKEN"]
+    consumer_id = os.environ.get("RELAY_CONSUMER_ID")
+    heartbeat_token = os.environ.get("RELAY_HEARTBEAT_TOKEN", os.environ.get("RELAY_AGENT_TOKEN", token))
     store = AgentStore(Path(os.environ.get("AGENT_DATA_DIR", "./data/nas-agent")))
     limit = min(100, max(1, args.limit))
     while True:
         try:
-            received = poll_once(base_url, token, store, limit)
-            heartbeat(base_url, token, store)
+            received = poll_once(base_url, token, store, limit, consumer_id)
+            heartbeat(base_url, heartbeat_token, store)
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as exc:
             print(f"poll failed: {exc}")
             if args.once:

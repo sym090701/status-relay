@@ -19,6 +19,10 @@
 - 项目级历史和最新状态查询（需单独的只读查询令牌）；
 - Agent 心跳、积压年龄和受保护指标接口；
 - SQLite 在线备份与完整性检查脚本。
+- 过期未确认事件进入死信状态，支持受保护的查看和重新入队；
+- Relay 上报限流、认证失败审计和数据库/磁盘就绪检查；
+- 家庭状态历史按时间和行数自动保留；
+- 标准 Prometheus 指标接口。
 
 本轮新增功能已在本地测试并同步到代码仓库；143/158 的线上服务仍保持上一版，待下一次有明确远程维护窗口时再升级。
 
@@ -85,6 +89,10 @@ NAS Agent 提交已保存的 `event_id` 数组：
 }
 ```
 
+### 多消费者接口
+
+配置 `RELAY_CONSUMER_TOKENS=consumer_id=token` 后，可以为备份 Agent、分析服务或第二个 NAS 建立独立消费组。消费者使用 `GET /v1/consumers/<consumer_id>/events?cursor=0&limit=50` 拉取，并使用 `POST /v1/consumers/<consumer_id>/ack` 提交 ACK。每个消费者都有独立的 ACK 记录，互不抢占其他消费者的事件。使用 `RELAY_CONSUMER_PROJECTS=consumer_id=project1|project2` 可以进一步限制消费者可见的项目。未配置项目范围时，该消费者可读取 Relay 队列中的所有项目。消费者 token 与传统 NAS Agent token 分开配置，心跳仍通过传统 Agent token 上报。`agent.py` 设置 `RELAY_CONSUMER_ID` 和 `RELAY_CONSUMER_TOKEN` 后会自动使用这组接口。
+
 ### `GET /healthz`
 
 返回服务状态、未确认事件数量和最老未确认事件年龄。它不包含密钥或事件内容。
@@ -100,6 +108,18 @@ NAS Agent 提交已保存的 `event_id` 数组：
 ### `POST /v1/heartbeat` 和 `GET /metrics`
 
 NAS Agent 使用自己的 Bearer token 提交心跳。`/metrics` 也只对 Agent token 开放，返回各 Agent 最后心跳、cursor、积压数量和最老事件年龄；不要把它公开到公网。
+
+### `GET /readyz`
+
+就绪检查会验证 SQLite 可写、剩余磁盘空间和当前队列状态。数据库不可写或剩余空间低于 `RELAY_MIN_FREE_BYTES` 时返回 `503`。`/healthz` 适合作为存活检查，`/readyz` 适合作为反向代理和 systemd 的流量准入检查。
+
+### 死信事件管理
+
+未确认事件超过 `RELAY_EVENT_TTL` 后会标记为 `expired_unacked`，不再被普通 Agent 拉取，但仍保留在数据库中供人工处理。配置独立的 `RELAY_ADMIN_TOKENS` 后，管理员可以使用 `GET /v1/dead-letters?limit=100` 查看摘要，并使用 `POST /v1/dead-letters/<event_id>` 重新入队。管理令牌不与 Agent、项目查询或 Webhook 凭据复用。重新入队会刷新该事件的投递有效期。
+
+### `GET /metrics/prometheus`
+
+使用 Agent Bearer token 访问，返回待处理事件、死信数量、最近五分钟认证失败数量和最老待处理事件年龄的 Prometheus 文本格式。反向代理不应把该接口公开给普通公网客户端。
 
 ## 本地运行
 
@@ -171,13 +191,20 @@ python3 agent.py --once
 | `RELAY_INGEST_KEYS` | 无，必填 | Webhook 签名密钥映射 |
 | `RELAY_INGEST_PROJECTS` | 无，必填 | 上报 key 到项目名的授权映射；所有 key 均需配置 |
 | `RELAY_AGENT_TOKENS` | 无，必填 | Agent Bearer token 映射 |
+| `RELAY_CONSUMER_TOKENS` | 空 | 独立消费者 token 映射，格式为 `consumer_id=token` |
+| `RELAY_CONSUMER_PROJECTS` | 空 | 消费者项目范围，格式为 `consumer_id=project1|project2` |
 | `RELAY_QUERY_TOKENS` | 空 | 项目只读查询 token，格式为 `project=token`；不与 Agent token 复用 |
+| `RELAY_ADMIN_TOKENS` | 空 | 死信查看和重新入队的管理员 token，格式为 `name=token` |
 | `RELAY_MAX_BODY_BYTES` | `65536` | 请求体大小上限，单位字节 |
+| `RELAY_RATE_LIMIT_EVENTS` / `RELAY_RATE_LIMIT_WINDOW` | `120` / `60` | 每个上报 key 在时间窗口内允许的已验证事件数 |
+| `RELAY_MIN_FREE_BYTES` | `52428800` | `/readyz` 要求的最小可用磁盘空间 |
 | `RELAY_TIMESTAMP_SKEW` | `300` | 签名时间戳允许的偏差，单位秒 |
 | `RELAY_EVENT_TTL` | `604800` | 事件投递有效期，默认 7 天 |
 | `RELAY_MAX_EVENTS` | `100000` | Relay 数据库事件行数上限，包括已确认但尚未过期和未确认事件 |
 | `RELAY_URL` | 无，必填 | Agent 连接的 Relay 基础地址 |
 | `RELAY_AGENT_TOKEN` | 无，必填 | Agent 的 Bearer token |
+| `RELAY_CONSUMER_ID` / `RELAY_CONSUMER_TOKEN` | 空 | 可选的独立消费组。设置后 Agent 使用多消费者接口 |
+| `RELAY_HEARTBEAT_TOKEN` | `RELAY_AGENT_TOKEN` | 多消费者模式下用于心跳和指标的传统 Agent token |
 | `AGENT_DATA_DIR` | `./data/nas-agent` | Agent 本地 SQLite 目录 |
 | `AGENT_POLL_SECONDS` | `30` | Agent 轮询间隔，单位秒 |
 | `AGENT_ID` | `nas-agent` | Agent 心跳中的稳定标识 |
@@ -197,15 +224,15 @@ journalctl -u status-relay-agent.service -n 50 --no-pager
 
 ## 当前版本限制
 
-- NAS 端目前将所有项目的事件保存在同一个 `events.sqlite3` 中，按 `project` 字段区分；尚无历史记录或最新状态的远程查询接口。
+- NAS 端目前将所有项目的事件保存在同一个 `events.sqlite3` 中，按 `project` 字段区分；Relay 已提供项目历史和最新状态查询，NAS 本地仍未按项目拆分文件。
 - 事件默认有效期为 7 天。超过有效期的未确认事件不会再投递；如 NAS 可能离线更久，应调整 `RELAY_EVENT_TTL` 并监控队列。
-- 当前 Agent token 共享同一个队列和 ACK 状态，**不是**多 NAS 独立消费或读取隔离。上报密钥绑定项目，但这不等于完整的多租户权限系统。
+- 当前 Agent token 共享同一个队列和 ACK 状态，**不是**多 NAS 独立消费或读取隔离。多消费者游标和订阅组仍待实现。上报密钥绑定项目，但这不等于完整的多租户权限系统。
 - 项目历史查询已按查询 token 隔离；NAS Agent 队列本身仍是共享消费者模型，不要把 Agent token 交给小喵或公网项目。
 - Relay 自身提供 HTTP；Tailscale 内传输由 Tailnet 保护。若通过公网访问，必须另行配置 HTTPS 反向代理，且不应公开 Agent 拉取和 ACK 接口。
 - `event_id` 重复时以首次入队记录为准；客户端重试应保留原 `event_id`，但使用新的 Nonce 和签名。`send_event.py` 每次执行都会生成新 `event_id`。
 - 队列达到 `RELAY_MAX_EVENTS` 时，新事件返回 503，需要发送端保留原 `event_id` 并稍后重试；已存在的事件仍可幂等重试。上限按事件条数而非数据库字节数计算，不能替代磁盘配额与告警。已确认且过期的事件可在后续请求中清理；过期但未确认的事件被保留，需人工检查和处理，避免静默丢数据。
 - Agent 每批最多拉取 100 条，遇到满批会立即拉取下一批；不足一批时按 `AGENT_POLL_SECONDS` 等待。默认轮询间隔为 30 秒，正常情况下会带来最多约一个轮询周期的额外延迟，网络和故障会增加延迟。
-- 本项目尚未提供管理界面、自动定时备份、死信队列或独立的多消费者投递状态；`backup_relay.py` 只提供手动一致性备份。
+- 本项目尚未提供管理界面、自动定时备份或独立的多消费者投递状态。过期未确认事件已有死信状态和受保护的重新入队接口，`backup_relay.py` 仍只提供手动一致性备份。
 
 ## 计划：按项目存储与远程查询
 
@@ -257,6 +284,7 @@ journalctl -u status-relay-agent.service -n 50 --no-pager
 - 小喵提交预热：独立的 `HOME_DEVICE_ID` 与 `HOME_DEVICE_SECRET`，HMAC-SHA256。服务启动时要求 secret 至少 32 个字符且与其他凭据不同；密钥泄漏可在服务配置中替换并重启，设备同步更新。读凭据与命令凭据独立轮换。
 - 家庭 Agent：单独的 `HOME_AGENT_TOKEN`；该令牌能写状态、领取命令并提交执行结果，只放在可信家庭主机和 143，不交给小喵或公开代理。家庭 Agent 与本服务使用 HTTPS；仅在 Tailscale 等已确认受保护的私网中才可明确设置 `HOME_ALLOW_PRIVATE_HTTP=1`。
 - 读取和 Agent token 用独立、随机、至少 32 个字符的值。凭据通过受限环境文件或密钥文件配置，文件只允许服务账户读取，不写进固件源码、仓库、请求日志或 URL。小喵端使用受保护的设备配置；设备固件提取仍可能泄密，必要时吊销并轮换。
+- `HOME_HISTORY_TTL` 默认保留 30 天状态历史，`HOME_HISTORY_MAX_ROWS` 默认最多保留 100000 行。每次家庭 Agent 上报状态时会执行时间和行数清理，避免历史库无限增长；当前状态记录不受清理影响。
 - Ubuntu 的 guard 补丁增加 `PREHEAT_RELAY_TOKEN_FILE`，供家庭 Agent 使用独立 Bearer token；原有 `PREHEAT_TOKEN_FILE` 或来源 IP 规则继续有效。该独立令牌的预热请求必须携带 guard 头，状态读取也使用它。Agent 用 `HOME_QUOTA_TOKEN_FILE` 指向仅相关服务账户可读的令牌文件；不要关闭 Ubuntu 原有鉴权。
 
 ### 状态查询

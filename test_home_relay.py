@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib, hmac, json, tempfile, threading, time, unittest, urllib.error, urllib.request, uuid
 from unittest.mock import patch
 from pathlib import Path
-from home_relay import HomeConfig, HomeServer
+from home_relay import HomeConfig, HomeServer, Store
 from home_agent import Journal, tick
 
 class HomeTests(unittest.TestCase):
@@ -116,5 +116,16 @@ class HomeTests(unittest.TestCase):
         for thread in workers: thread.start()
         for thread in workers: thread.join()
         self.assertEqual(outcomes.count(202),1); self.assertEqual(outcomes.count(429),5)
+
+    def test_state_history_retention_is_bounded(self):
+        path = Path(self.tmp.name) / 'bounded.sqlite'
+        store = Store(path, history_ttl=10, history_max_rows=2)
+        store.record_state(100, '{"quota":{},"mac":{},"preheat":{}}')
+        store.record_state(105, '{"quota":{},"mac":{},"preheat":{}}')
+        store.record_state(106, '{"quota":{},"mac":{},"preheat":{}}')
+        store.record_state(120, '{"quota":{},"mac":{},"preheat":{}}')
+        with store.connect() as db:
+            rows = db.execute('SELECT updated_at FROM home_state_history ORDER BY updated_at').fetchall()
+        self.assertEqual([row[0] for row in rows], [120])
 
 if __name__ == '__main__': unittest.main()
