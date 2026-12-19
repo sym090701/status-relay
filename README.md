@@ -1,5 +1,21 @@
 # Status Relay
 
+## 只读体检
+
+`doctor.py` 汇总 Relay 存活和队列、Agent 心跳、家庭状态新鲜度、本机 NAS SQLite 完整性及备份文件时间。各项缺少配置时显示 `unknown`。它不发送事件或触发预热，也不调用会写入探针记录的 `/readyz`。在有 Tailscale 访问权限的 NAS 上可运行：
+
+```bash
+export DOCTOR_AGENT_TOKEN='通过安全方式取得的 Agent 令牌'
+export DOCTOR_HOME_READ_TOKEN='通过安全方式取得的家庭状态只读令牌'
+python3 doctor.py --relay-url http://<tailscale-ip>:8780 \
+  --home-url https://<家庭状态域名> --agent-id nas-agent \
+  --nas-db /path/to/events.sqlite3 --backup-dir /path/to/backups
+```
+
+请通过受保护的服务环境或交互方式提供凭据，不要把真实令牌写进命令历史或仓库。家庭状态地址要求 HTTPS 并使用系统证书验证。Relay HTTP 地址只应通过受信任的 Tailscale 网络访问，`/metrics` 不应公开到公网。未配置令牌时相应检查为未知。
+
+结果为 JSON。退出码 0 表示所有检查正常，1 表示存在警告或未知，2 表示存在错误。备份检查只依据目录内文件时间，不能证明文件可恢复。数据库检查只说明本机数据库可读且通过 SQLite quick_check，不能证明最近事件已端到端送达。此版本没有测试事件模式、远程 NAS 检查、服务进程或 Tailscale 连接的独立检查，也没有单独的证书到期检查。
+
 一个面向公网项目和家庭 NAS 的轻量状态中转服务。
 
 它把“公网项目上报少量运行状态”和“家庭 NAS 保存状态”拆成两条机器链路：公网项目向 Relay 提交签名事件，NAS Agent 通过 Tailscale 主动拉取、落盘并确认。NAS 不需要开放公网入站端口，也不需要把 SMB 或管理接口暴露到互联网。
