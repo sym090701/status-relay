@@ -6,7 +6,7 @@
 
 上报使用独立项目密钥；本地 SQLite outbox 在网络失败时保留事件，重试沿用事件 ID。默认每次执行最多发送 100 条，outbox 上限 10000 条。部署示例为 `deploy/status-relay-ecs-reporter.service` 和对应 timer。仅在受信任的 Tailscale 链路显式设置 `RELAY_TRUST_TAILSCALE=1` 时使用 HTTP，其他链路要求验证证书的 HTTPS。TG 采集器需要在目标主机执行并取得只读容器状态的访问能力，不能据此宣称远程部署完成。
 
-部署记录（2026-12-20）：ECS 采集器已部署在 143，每五分钟检查本机 `/api/session`，使用单独的项目上报密钥。Relay 和 NAS 已验证接收与 ACK，Relay 原配置备份在 `/root/status-relay-ecs-20261220094032`。TG 采集代码仅完成本地测试，目标服务器连接、传输链路、凭据和实际部署仍待确认。
+部署记录（2026-12-20）：ECS 采集器已部署在 143，每五分钟检查本机 `/api/session`，使用单独的项目上报密钥。Relay 和 NAS 已验证接收与 ACK，Relay 原配置备份在 `/root/status-relay-ecs-20261220094032`。TG Insight 采集器也已部署，使用独立 `tg-insight` 项目签名，经 HTTPS 每五分钟上报容器状态；首次上报、NAS 落盘和 ACK 已验证，跨项目上报返回 403。TG 的密钥文件仅 root 可读，采集服务以 root 运行以访问 Docker socket，该权限可以控制 Docker，脚本本身只执行固定的容器状态查询。TG 部署前 Relay 配置备份位于 `/root/status-relay-tg-20261220131526`。以上为部署时快照，后续状态应重新检查。
 
 ## 只读体检
 
