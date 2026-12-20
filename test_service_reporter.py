@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,15 @@ class ReporterTests(unittest.TestCase):
 
     @patch('service_reporter.subprocess.run', side_effect=OSError('denied'))
     def test_unavailable_docker_is_unknown(self, _):
+        self.assertIsNone(service_reporter.collect('tg')['healthy'])
+
+    @patch('service_reporter.subprocess.run')
+    def test_tg_docker_health(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, stdout='running healthy\n')
+        self.assertTrue(service_reporter.collect('tg')['healthy'])
+        run.return_value = subprocess.CompletedProcess([], 0, stdout='running unhealthy\n')
+        self.assertFalse(service_reporter.collect('tg')['healthy'])
+        run.return_value = subprocess.CompletedProcess([], 0, stdout='unexpected status\n')
         self.assertIsNone(service_reporter.collect('tg')['healthy'])
 
 

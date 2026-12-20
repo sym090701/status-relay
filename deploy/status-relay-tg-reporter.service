@@ -1,0 +1,19 @@
+[Unit]
+Description=Report TG Insight container health to Status Relay
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=RELAY_INGEST_URL=https://statusrelay.hkz.241214.top/v1/events
+Environment=RELAY_KEY_ID=tg-insight
+Environment=RELAY_SECRET_FILE=/etc/status-relay/tg-reporter.key
+Environment=REPORTER_DB=/var/lib/status-relay-tg-reporter/outbox.sqlite3
+ExecStart=/usr/bin/python3 /opt/status-relay/service_reporter.py tg
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/status-relay-tg-reporter

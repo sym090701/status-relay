@@ -1,0 +1,10 @@
+[Unit]
+Description=Report TG Insight container health periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=status-relay-tg-reporter.service
+
+[Install]
+WantedBy=timers.target
