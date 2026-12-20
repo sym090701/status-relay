@@ -51,7 +51,7 @@ class RelayTests(unittest.TestCase):
         cfg.ingest_keys = {"demo": "webhook-secret"}
         cfg.ingest_projects = {"demo": "p"}
         cfg.query_tokens = {"p": "query-secret"}
-        cfg.agent_tokens = {"nas158": "agent-secret"}
+        cfg.agent_tokens = {"nas-agent": "agent-secret"}
         cfg.consumer_tokens = {"backup": "consumer-secret"}
         cfg.consumer_projects = {"backup": {"p"}}
         cfg.max_body_bytes = 65536
@@ -187,10 +187,10 @@ class RelayTests(unittest.TestCase):
         forbidden=urllib.request.Request(f"{self.base}/v1/projects/other/latest",headers={"Authorization":"Bearer query-secret"})
         with self.assertRaises(urllib.error.HTTPError) as error: self.json_request(forbidden)
         self.assertEqual(error.exception.code,401); error.exception.close()
-        heartbeat=urllib.request.Request(f"{self.base}/v1/heartbeat",data=b'{"agent_id":"nas158","cursor":1}',headers={"Authorization":"Bearer agent-secret","Content-Type":"application/json"},method="POST")
+        heartbeat=urllib.request.Request(f"{self.base}/v1/heartbeat",data=b'{"agent_id":"nas-agent","cursor":1}',headers={"Authorization":"Bearer agent-secret","Content-Type":"application/json"},method="POST")
         self.assertEqual(self.json_request(heartbeat)["ok"],True)
         metrics=urllib.request.Request(f"{self.base}/metrics",headers={"Authorization":"Bearer agent-secret"})
-        self.assertEqual(self.json_request(metrics)["heartbeats"][0]["agent_id"],"nas158")
+        self.assertEqual(self.json_request(metrics)["heartbeats"][0]["agent_id"],"nas-agent")
 
     def test_dead_letter_requeue_rate_limit_and_payload_bounds(self):
         store = RelayStore(Path(self.temp.name) / "store.sqlite", event_ttl=1, max_events=10)

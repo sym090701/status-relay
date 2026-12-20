@@ -6,7 +6,7 @@ After=network-online.target status-relay.service
 Type=oneshot
 User=status-relay
 Group=status-relay
-Environment=RELAY_INGEST_URL=http://100.73.197.18:8780/v1/events
+Environment=RELAY_INGEST_URL=http://<tailscale-ip>:8780/v1/events
 Environment=RELAY_TRUST_TAILSCALE=1
 Environment=RELAY_KEY_ID=aliyun-ecs-control
 Environment=RELAY_SECRET_FILE=/etc/status-relay/ecs-reporter.key

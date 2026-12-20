@@ -12,6 +12,12 @@ import service_reporter
 
 
 class ReporterTests(unittest.TestCase):
+    def test_tailscale_address_range(self):
+        self.assertTrue(service_reporter.is_tailscale_ipv4('100.64.0.1'))
+        self.assertTrue(service_reporter.is_tailscale_ipv4('100.127.255.254'))
+        self.assertFalse(service_reporter.is_tailscale_ipv4('100.128.0.1'))
+        self.assertFalse(service_reporter.is_tailscale_ipv4('relay.example.com'))
+
     def test_failed_send_persists_and_retries_same_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             secret = Path(tmp) / 'secret'

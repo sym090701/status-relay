@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,13 @@ import time
 import urllib.request
 import uuid
 from urllib.parse import urlsplit
+
+
+def is_tailscale_ipv4(hostname):
+    try:
+        return ipaddress.ip_address(hostname) in ipaddress.ip_network('100.64.0.0/10')
+    except ValueError:
+        return False
 
 
 def collect(mode):
@@ -54,7 +62,7 @@ def main():
     project = {'ecs': 'aliyun-ecs-control', 'tg': 'tg-insight'}[args.mode]
     url = os.environ['RELAY_INGEST_URL']
     parts = urlsplit(url)
-    if parts.scheme != 'https' and not (parts.scheme == 'http' and parts.hostname == '100.73.197.18' and os.environ.get('RELAY_TRUST_TAILSCALE') == '1'):
+    if parts.scheme != 'https' and not (parts.scheme == 'http' and is_tailscale_ipv4(parts.hostname or '') and os.environ.get('RELAY_TRUST_TAILSCALE') == '1'):
         raise SystemExit('Relay requires HTTPS or explicitly trusted Tailscale address')
     secret = Path(os.environ['RELAY_SECRET_FILE']).read_text().strip()
     if not secret:

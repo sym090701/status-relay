@@ -2,11 +2,9 @@
 
 ## 服务状态上报
 
-`service_reporter.py` 可采集 ECS Control 的本机 `/api/session` 只读响应，或在 TG Insight 所在主机读取 Docker 容器的健康状态。ECS 结果反映接口是否响应，不能证明云端 API、云实例或定时策略正常。TG 容器检查失败时健康状态为未知。采集内容不包含账户、令牌、消息或会话信息。
+`service_reporter.py` 提供本机 HTTP 服务和 Docker 容器状态的采集示例。HTTP 结果反映接口是否响应，不能证明外部依赖或业务任务正常。容器检查失败时健康状态为未知。采集内容不包含账户、令牌、消息或会话信息。
 
-上报使用独立项目密钥；本地 SQLite outbox 在网络失败时保留事件，重试沿用事件 ID。默认每次执行最多发送 100 条，outbox 上限 10000 条。部署示例为 `deploy/status-relay-ecs-reporter.service` 和对应 timer。仅在受信任的 Tailscale 链路显式设置 `RELAY_TRUST_TAILSCALE=1` 时使用 HTTP，其他链路要求验证证书的 HTTPS。TG 采集器需要在目标主机执行并取得只读容器状态的访问能力，不能据此宣称远程部署完成。
-
-部署记录（2026-12-20）：ECS 采集器已部署在 143，每五分钟检查本机 `/api/session`，使用单独的项目上报密钥。Relay 和 NAS 已验证接收与 ACK，Relay 原配置备份在 `/root/status-relay-ecs-20261220094032`。TG Insight 采集器也已部署，使用独立 `tg-insight` 项目签名，经 HTTPS 每五分钟上报容器状态；首次上报、NAS 落盘和 ACK 已验证，跨项目上报返回 403。TG 的密钥文件仅 root 可读，采集服务以 root 运行以访问 Docker socket，该权限可以控制 Docker，脚本本身只执行固定的容器状态查询。TG 部署前 Relay 配置备份位于 `/root/status-relay-tg-20261220131526`。以上为部署时快照，后续状态应重新检查。
+上报使用独立项目密钥；本地 SQLite outbox 在网络失败时保留事件，重试沿用事件 ID。默认每次执行最多发送 100 条，outbox 上限 10000 条。部署模板及对应 timer 位于 `deploy/`，使用前应替换 URL 等示例值。仅在已确认受信任的 Tailscale 链路上显式设置 `RELAY_TRUST_TAILSCALE=1` 时允许 IPv4 地址范围 `100.64.0.0/10` 的 HTTP，其他链路要求验证证书的 HTTPS。Docker socket 通常具有控制容器和主机的高权限，应限制访问。
 
 ## 只读体检
 
@@ -48,8 +46,6 @@ python3 doctor.py --relay-url http://<tailscale-ip>:8780 \
 - 家庭状态历史按时间和行数自动保留；
 - 标准 Prometheus 指标接口。
 
-本轮新增功能已在本地测试、同步到代码仓库并部署到 143/158。新消费者和管理员令牌配置仍未启用，现有生产凭据与预热开关保持原样。
-
 ## 架构
 
 ```text
@@ -62,7 +58,7 @@ python3 doctor.py --relay-url http://<tailscale-ip>:8780 \
                          NAS SQLite
 ```
 
-生产部署时，Relay 绑定公网服务器的 Tailscale 地址。公网项目可使用 `https://statusrelay.hkz.241214.top/v1/events` 提交带项目签名的 POST 请求，或通过受信任的 Tailnet 访问。HTTPS 入口限制请求方法、请求频率及请求体大小，未签名请求会被拒绝。2026-12-20 已验证 TLS、拒绝未授权请求、私有路径限制、ECS 项目签名事件的 HTTPS 提交，以及该事件在 NAS 的落盘和 ACK。部署前的 Nginx 配置备份在 `/root/statusrelay-nginx-20261220095843.conf`。
+生产部署时，可将 Relay 绑定至受信任的私有网络地址，并通过受限 HTTPS 反向代理为公网项目提供签名上报入口。代理应限制请求方法、请求频率和请求体大小，不应公开 Agent 拉取、ACK 或管理接口。
 
 ## API
 
@@ -161,7 +157,7 @@ export RELAY_PORT=8780
 export RELAY_DB="$PWD/data/relay.sqlite3"
 export RELAY_INGEST_KEYS='demo=replace-with-a-long-random-secret'
 export RELAY_INGEST_PROJECTS='demo=smoke-test'
-export RELAY_AGENT_TOKENS='nas158=replace-with-a-long-random-token'
+export RELAY_AGENT_TOKENS='nas-agent=replace-with-a-long-random-token'
 python3 relay.py
 ```
 
@@ -242,7 +238,7 @@ journalctl -u status-relay.service -n 50 --no-pager
 journalctl -u status-relay-agent.service -n 50 --no-pager
 ```
 
-143 的 Relay 和 158 的 Agent 分别运行在不同主机上，应在各自主机执行对应命令。SQLite 数据库应使用 SQLite 的备份机制或在停止写入后备份，运行时注意 WAL 文件的一致性。
+Relay 和 Agent 可运行在不同主机上，应在各自主机执行对应命令。SQLite 数据库应使用 SQLite 的备份机制或在停止写入后备份，运行时注意 WAL 文件的一致性。
 
 **升级提示：**旧配置没有 `RELAY_INGEST_PROJECTS`。升级 Relay 前必须根据实际项目添加每个 key 的映射，否则服务会拒绝启动；项目不匹配的上报会返回 403。先备份代码和配置，再执行升级和验证。
 
@@ -264,15 +260,15 @@ journalctl -u status-relay-agent.service -n 50 --no-pager
 
 - NAS 按项目分目录和 SQLite 文件保存历史事件，例如 `xiaomiao/events.sqlite3` 和 `cellnest/events.sqlite3`。已有数据按 `project` 迁移，迁移前备份并验证数据完整性。
 - NAS 按项目分文件保存历史事件；当前 Relay 查询接口已经支持项目历史和最新事件，NAS 本地仍使用单个事件库。
-- 提供 NAS 侧的只读查询服务，通过 Tailscale 供 143 服务器访问；当前公网项目使用 143 上的项目查询接口。
+- 提供 NAS 侧的只读查询服务，通过受信任的私有网络访问；当前项目查询由 Relay 提供。
 - 按项目配置独立的读写凭据和授权范围，限制跨项目访问；对项目名做安全校验，避免其被用作任意文件路径。中转队列现有的拉取和 ACK 接口不作为历史查询接口。
 - 记录查询访问日志，保护凭据和敏感数据；远程请求只允许读取，不提供任意文件访问或设备控制。
 
 建议的数据流：
 
 ```text
-写入：公网项目 → 143 Relay → Tailscale → 158 NAS，按项目保存历史事件
-读取：公网项目 → 143 查询入口 → Tailscale → 158 NAS 查询历史或最新状态
+写入：公网项目 → Relay → 私有网络 → NAS，按项目保存历史事件
+读取：公网项目 → Relay 查询入口 → 私有网络 → NAS 查询历史或最新状态
 ```
 
 ## 安全边界
@@ -296,19 +292,15 @@ journalctl -u status-relay-agent.service -n 50 --no-pager
 
 运行时数据、环境文件、SQLite 数据库和密钥均不应提交到 Git。
 
-## 小喵家外状态和预热（状态读取已部署）
+## 家庭状态和预热
 
 `home_relay.py` 是独立的单项目服务，使用独立 SQLite 数据库和凭据，不接入 `/v1/events` 或 NAS Agent 的 ACK 队列。`home_agent.py` 在家庭侧主动连接该服务，读取 Ubuntu 额度服务并提交经过白名单筛选的状态；它只支持固定的 `preheat` 操作，不能执行 Shell、任意 URL 或文件操作。小喵在家庭 Wi-Fi 沿用原有局域网接口；SSID 只是网络选择条件，不能作为身份认证。
-
-**部署快照（2026-11-18）：** 独立中继、受限 HTTPS 反代、家庭 Agent 和 Ubuntu guard 已部署；公网状态读取已验证。远程预热执行开关仍关闭：签名请求已在关闭执行的条件下完成链路测试，未执行真实预热。小喵固件尚未接入或实机验证。部署状况会变化，后续升级前应重新核对。
-
-**代码升级快照（2026-12-05）：** 143 的 `relay.py` 和 `home_relay.py`、158 的 `agent.py` 已升级到提交 `e0ff4d1`。`/readyz`、家庭服务 `/healthz` 和两个 systemd 服务均已检查通过。未执行真实预热，未启用新的消费者或管理员配置。
 
 ### 凭据与边界
 
 - 小喵状态及命令结果读取：`HOME_READ_TOKEN`，Bearer token，只能读取本服务的小喵数据；不能领取命令或访问 NAS 队列。
 - 小喵提交预热：独立的 `HOME_DEVICE_ID` 与 `HOME_DEVICE_SECRET`，HMAC-SHA256。服务启动时要求 secret 至少 32 个字符且与其他凭据不同；密钥泄漏可在服务配置中替换并重启，设备同步更新。读凭据与命令凭据独立轮换。
-- 家庭 Agent：单独的 `HOME_AGENT_TOKEN`；该令牌能写状态、领取命令并提交执行结果，只放在可信家庭主机和 143，不交给小喵或公开代理。家庭 Agent 与本服务使用 HTTPS；仅在 Tailscale 等已确认受保护的私网中才可明确设置 `HOME_ALLOW_PRIVATE_HTTP=1`。
+- 家庭 Agent：单独的 `HOME_AGENT_TOKEN`；该令牌能写状态、领取命令并提交执行结果，只放在可信主机，不交给小喵或公开代理。家庭 Agent 与本服务使用 HTTPS；仅在 Tailscale 等已确认受保护的私网中才可明确设置 `HOME_ALLOW_PRIVATE_HTTP=1`。
 - 读取和 Agent token 用独立、随机、至少 32 个字符的值。凭据通过受限环境文件或密钥文件配置，文件只允许服务账户读取，不写进固件源码、仓库、请求日志或 URL。小喵端使用受保护的设备配置；设备固件提取仍可能泄密，必要时吊销并轮换。
 - `HOME_HISTORY_TTL` 默认保留 30 天状态历史，`HOME_HISTORY_MAX_ROWS` 默认最多保留 100000 行。每次家庭 Agent 上报状态时会执行时间和行数清理，避免历史库无限增长；当前状态记录不受清理影响。
 - Ubuntu 的 guard 补丁增加 `PREHEAT_RELAY_TOKEN_FILE`，供家庭 Agent 使用独立 Bearer token；原有 `PREHEAT_TOKEN_FILE` 或来源 IP 规则继续有效。该独立令牌的预热请求必须携带 guard 头，状态读取也使用它。Agent 用 `HOME_QUOTA_TOKEN_FILE` 指向仅相关服务账户可读的令牌文件；不要关闭 Ubuntu 原有鉴权。
@@ -357,10 +349,10 @@ Content-Type: application/json
 
 ### Ubuntu 原子 guard 与部署前置条件
 
-现有 Ubuntu `Preheater.run()` 的手动模式没有在锁内检查活跃窗口；外部预检查无法消除与自动预热或其他请求的竞态。因此 `home_agent.py` 默认 `HOME_ENABLE_PREHEAT` 不开启，并要求 Ubuntu `/api/preheat/status` 返回 `remote_preheat_guard: 1`；未提供 guard 时即便显式开启也会拒绝调用。`deploy/quota-remote-guard.patch` 针对所检查的 Ubuntu 源码：通过 `X-Preheat-Guard: 1` 选择 `source=remote`，在现有预热锁内重新检查额度新鲜度和活跃窗口；手动局域网流程保持原样。已在目标服务上比对源码、备份并部署；以后升级前仍需重新核对版本、备份并验证旧接口，如源码不匹配不要强行应用。守卫与其他预热共享锁和已有成功/失败冷却；它无法阻止非预热的其他 Codex 会话在检查后独立创建窗口，所以仍不能承诺窗口状态不会变化。
+Ubuntu `Preheater.run()` 的手动模式没有在锁内检查活跃窗口；外部预检查无法消除与自动预热或其他请求的竞态。因此 `home_agent.py` 默认 `HOME_ENABLE_PREHEAT` 不开启，并要求 Ubuntu `/api/preheat/status` 返回 `remote_preheat_guard: 1`；未提供 guard 时即便显式开启也会拒绝调用。`deploy/quota-remote-guard.patch` 针对特定 Ubuntu 源码版本，通过 `X-Preheat-Guard: 1` 选择 `source=remote`，在现有预热锁内重新检查额度新鲜度和活跃窗口；手动局域网流程保持原样。部署前核对源码、备份并验证旧接口，如源码不匹配不要强行应用。守卫与其他预热共享锁和已有成功/失败冷却；它无法阻止非预热的其他 Codex 会话在检查后独立创建窗口，所以仍不能承诺窗口状态不会变化。
 
 实际启用之前，必须核实 Ubuntu 状态 token 的配置、授权 Agent 访问方式、服务身份和数据库权限。预热是实质性操作，会消耗额度；部署和模拟测试不自动调用真实预热。要进行一次真实验证须事先获得用户明确确认。
 
 ### 网络部署原则
 
-家庭服务监听 143 的 Tailscale 地址和端口 8781。公网 HTTPS 代理允许 `GET /v1/home/state`、`POST /v1/home/commands`、`GET /v1/home/commands/<UUID>`，以及经过项目签名鉴权的 `POST /v1/events`。拒绝其他方法及所有 `/v1/home/agent/*`、`/v1/ack`、指标和管理路径。家庭 Agent 通过 Tailscale 或单独受保护的内网路径访问 agent 接口，不能把 agent token 发给公网客户端。Nginx 使用独立限流区限制源 IP 请求、请求体不超过 8192 字节、合理读写超时，关闭访问日志；服务内的每设备速率限制不能替代代理层限流或磁盘监控。当前公网地址为 `https://statusrelay.hkz.241214.top`。可使用 [ISRG Root X1](certs/isrg-root-x1.pem) 作为信任锚，并核验主机名、有效期和完整链。该文件是公开根证书，不是私钥；需保留信任锚及证书链轮换方案。实际 TLS 客户端兼容性仍需在设备上验证。
+家庭服务应监听受信任的私有网络地址。公网 HTTPS 代理可按需允许 `GET /v1/home/state`、`POST /v1/home/commands`、`GET /v1/home/commands/<UUID>`，以及经过项目签名鉴权的 `POST /v1/events`。拒绝其他方法及所有 `/v1/home/agent/*`、`/v1/ack`、指标和管理路径。家庭 Agent 通过受保护的私网访问 Agent 接口，不能把 Agent token 发给公网客户端。代理应限制请求频率和请求体大小、设置合理超时，并避免记录敏感信息。客户端必须核验 TLS 主机名、有效期和完整证书链，并规划信任锚轮换。
