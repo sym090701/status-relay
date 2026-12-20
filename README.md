@@ -62,7 +62,7 @@ python3 doctor.py --relay-url http://<tailscale-ip>:8780 \
                          NAS SQLite
 ```
 
-生产部署时，Relay 绑定公网服务器的 Tailscale 地址。公网项目如果不在同一个 Tailnet，应通过 HTTPS 反向代理访问 Relay，或先把项目服务器加入 Tailnet。
+生产部署时，Relay 绑定公网服务器的 Tailscale 地址。公网项目可使用 `https://statusrelay.hkz.241214.top/v1/events` 提交带项目签名的 POST 请求，或通过受信任的 Tailnet 访问。HTTPS 入口限制请求方法、请求频率及请求体大小，未签名请求会被拒绝。2026-12-20 已验证 TLS、拒绝未授权请求、私有路径限制、ECS 项目签名事件的 HTTPS 提交，以及该事件在 NAS 的落盘和 ACK。部署前的 Nginx 配置备份在 `/root/statusrelay-nginx-20261220095843.conf`。
 
 ## API
 
@@ -363,4 +363,4 @@ Content-Type: application/json
 
 ### 网络部署原则
 
-建议新服务默认监听 143 的回环或 Tailscale 地址及单独端口 8781。公网 HTTPS 代理只允许 `GET /v1/home/state`、`POST /v1/home/commands` 和 `GET /v1/home/commands/<UUID>`；拒绝其他方法及所有 `/v1/home/agent/*`、现有 `/v1/events`、`/v1/ack` 和管理路径。家庭 Agent 通过 Tailscale 或单独受保护的内网路径访问 agent 接口，不能把 agent token 发给公网客户端。Nginx 使用独立限流区限制源 IP 的连接和请求、请求体不超过 8192 字节、合理读写超时，关闭敏感请求头和请求体日志；服务内的每设备速率限制不能替代代理层限流或磁盘监控。当前公网地址为 `https://statusrelay.hkz.241214.top`。该站点使用覆盖域名的通配符证书，公开链包含 Let's Encrypt YE2、ISRG Root YE 及 ISRG Root X2 交叉签名；可使用 [ISRG Root X1](certs/isrg-root-x1.pem) 作为信任锚，并核验主机名、有效期和完整链。该文件是公开根证书，不是私钥；需保留信任锚及证书链轮换方案。实际 TLS 客户端兼容性仍需在设备上验证。
+家庭服务监听 143 的 Tailscale 地址和端口 8781。公网 HTTPS 代理允许 `GET /v1/home/state`、`POST /v1/home/commands`、`GET /v1/home/commands/<UUID>`，以及经过项目签名鉴权的 `POST /v1/events`。拒绝其他方法及所有 `/v1/home/agent/*`、`/v1/ack`、指标和管理路径。家庭 Agent 通过 Tailscale 或单独受保护的内网路径访问 agent 接口，不能把 agent token 发给公网客户端。Nginx 使用独立限流区限制源 IP 请求、请求体不超过 8192 字节、合理读写超时，关闭访问日志；服务内的每设备速率限制不能替代代理层限流或磁盘监控。当前公网地址为 `https://statusrelay.hkz.241214.top`。可使用 [ISRG Root X1](certs/isrg-root-x1.pem) 作为信任锚，并核验主机名、有效期和完整链。该文件是公开根证书，不是私钥；需保留信任锚及证书链轮换方案。实际 TLS 客户端兼容性仍需在设备上验证。
