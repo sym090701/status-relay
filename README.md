@@ -6,6 +6,8 @@
 
 上报使用独立项目密钥；本地 SQLite outbox 在网络失败时保留事件，重试沿用事件 ID。默认每次执行最多发送 100 条，outbox 上限 10000 条。部署示例为 `deploy/status-relay-ecs-reporter.service` 和对应 timer。仅在受信任的 Tailscale 链路显式设置 `RELAY_TRUST_TAILSCALE=1` 时使用 HTTP，其他链路要求验证证书的 HTTPS。TG 采集器需要在目标主机执行并取得只读容器状态的访问能力，不能据此宣称远程部署完成。
 
+部署记录（2026-12-20）：ECS 采集器已部署在 143，每五分钟检查本机 `/api/session`，使用单独的项目上报密钥。Relay 和 NAS 已验证接收与 ACK，Relay 原配置备份在 `/root/status-relay-ecs-20261220094032`。TG 采集代码仅完成本地测试，目标服务器连接、传输链路、凭据和实际部署仍待确认。
+
 ## 只读体检
 
 `doctor.py` 汇总 Relay 存活和队列、Agent 心跳、家庭状态新鲜度、本机 NAS SQLite 完整性及备份文件时间。各项缺少配置时显示 `unknown`。它不发送事件或触发预热，也不调用会写入探针记录的 `/readyz`。在有 Tailscale 访问权限的 NAS 上可运行：
