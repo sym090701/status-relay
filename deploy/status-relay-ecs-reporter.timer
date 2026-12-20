@@ -1,0 +1,10 @@
+[Unit]
+Description=Report ECS Control health periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=status-relay-ecs-reporter.service
+
+[Install]
+WantedBy=timers.target

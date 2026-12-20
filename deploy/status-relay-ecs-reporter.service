@@ -1,0 +1,20 @@
+[Unit]
+Description=Report ECS Control health to Status Relay
+After=network-online.target status-relay.service
+
+[Service]
+Type=oneshot
+User=status-relay
+Group=status-relay
+Environment=RELAY_INGEST_URL=http://100.73.197.18:8780/v1/events
+Environment=RELAY_TRUST_TAILSCALE=1
+Environment=RELAY_KEY_ID=aliyun-ecs-control
+Environment=RELAY_SECRET_FILE=/etc/status-relay/ecs-reporter.key
+Environment=REPORTER_DB=/var/lib/status-relay-reporter/ecs.sqlite3
+ExecStart=/usr/bin/python3 /opt/status-relay/service_reporter.py ecs
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/status-relay-reporter
